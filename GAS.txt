@@ -1,0 +1,237 @@
+const SHEET_NAME = '記録';
+const TUNNEL_SHEET_NAME = 'tunnel';
+const FIRST_DATA_ROW = 2;
+
+/**
+ * GET: スプレッドシートから映像・音声URLを取得
+ */
+function doGet(e) {
+  try {
+    const sheet = SpreadsheetApp
+      .getActiveSpreadsheet()
+      .getSheetByName(SHEET_NAME);
+
+    if (!sheet) {
+      throw new Error('シート「' + SHEET_NAME + '」が見つかりません');
+    }
+
+    const lastRow = sheet.getLastRow();
+
+    if (lastRow < FIRST_DATA_ROW) {
+      return jsonResponse({ success: false, error: 'データがありません' });
+    }
+
+    const requestedRow =
+      (e && e.parameter && e.parameter.row)
+        ? e.parameter.row
+        : 'latest';
+
+    let actualRow;
+    let rowNumber;
+
+    if (requestedRow === 'latest') {
+      actualRow = lastRow;
+      rowNumber = actualRow - FIRST_DATA_ROW + 1;
+    } else {
+      rowNumber = Number(requestedRow);
+
+      if (!Number.isInteger(rowNumber) || rowNumber < 1) {
+        return jsonResponse({ success: false, error: '行番号が不正です' });
+      }
+
+      actualRow = FIRST_DATA_ROW + rowNumber - 1;
+    }
+
+    if (actualRow > lastRow) {
+      return jsonResponse({ success: false, error: '指定されたデータがありません' });
+    }
+
+    const values = sheet.getRange(actualRow, 1, 1, 8).getValues()[0];
+
+    const videoUrl = String(values[3] || '');
+    const audioUrl = String(values[4] || '');
+
+    if (!videoUrl || !audioUrl) {
+      return jsonResponse({
+        success: false,
+        error: '映像URLまたは音声URLが空欄です'
+      });
+    }
+
+    return jsonResponse({
+      success: true,
+      row: rowNumber,
+      videoId: String(values[1] || ''),
+      title: String(values[2] || ''),
+      videoUrl: videoUrl,
+      audioUrl: audioUrl,
+      videoQuality: String(values[5] || ''),
+      audioFormat: String(values[6] || ''),
+      expiresAt: values[7] ? String(values[7]) : ''
+    });
+
+  } catch (error) {
+    return jsonResponse({ success: false, error: error.message });
+  }
+}
+
+/**
+ * POST:
+ * statusあり → tunnelシート
+ * statusなし → 記録シート
+ */
+function doPost(e) {
+  try {
+    const data = JSON.parse(e.postData.contents);
+    const ss = SpreadsheetApp.getActiveSpreadsheet();
+
+    // tunnelシートへの記録
+    if (data.status) {
+      let tunnelSheet = ss.getSheetByName(TUNNEL_SHEET_NAME);
+
+      if (!tunnelSheet) {
+        tunnelSheet = ss.insertSheet(TUNNEL_SHEET_NAME);
+      }
+
+      // 見出しを用意
+      if (tunnelSheet.getLastRow() === 0) {
+        tunnelSheet.appendRow([
+          'URL',
+          '状態',
+          '起動日時',
+          '停止日時'
+        ]);
+      }
+
+      const now = new Date();
+
+      // 起動時：新しい行を追加
+      if (data.status === '稼働中') {
+        if (!data.url) {
+          throw new Error('URLが指定されていません');
+        }
+
+        tunnelSheet.appendRow([
+          data.url,
+          '稼働中',
+          now,
+          ''
+        ]);
+
+        return jsonResponse({
+          success: true,
+          message: 'トンネルの起動を記録しました'
+        });
+      }
+
+      // 停止時：同じURLの最新の稼働中行を更新
+      if (data.status === '停止') {
+        if (!data.url) {
+          throw new Error('URLが指定されていません');
+        }
+
+        const lastRow = tunnelSheet.getLastRow();
+
+        if (lastRow >= 2) {
+          const values = tunnelSheet
+            .getRange(2, 1, lastRow - 1, 2)
+            .getValues();
+
+          for (let i = values.length - 1; i >= 0; i--) {
+            const url = values[i][0];
+            const status = values[i][1];
+
+            if (url === data.url && status === '稼働中') {
+              const targetRow = i + 2;
+
+              tunnelSheet.getRange(targetRow, 2).setValue('停止');
+              tunnelSheet.getRange(targetRow, 4).setValue(now);
+
+              return jsonResponse({
+                success: true,
+                message: 'トンネルの停止を記録しました'
+              });
+            }
+          }
+        }
+
+        return jsonResponse({
+          success: false,
+          error: '該当する稼働中の記録が見つかりません'
+        });
+      }
+
+      throw new Error('不明なステータスです');
+    }
+
+    // 通常の「記録」シートへの追加
+    const sheet = ss.getSheetByName(SHEET_NAME);
+
+    if (!sheet) {
+      throw new Error('シート「' + SHEET_NAME + '」が見つかりません');
+    }
+
+    sheet.appendRow([
+      new Date(),
+      data.videoId || '',
+      data.title || '',
+      data.videoUrl || '',
+      data.audioUrl || '',
+      data.videoQuality || '',
+      data.audioFormat || '',
+      data.expiresAt || ''
+    ]);
+
+    return jsonResponse({
+      success: true,
+      message: '記録しました'
+    });
+
+  } catch (error) {
+    return jsonResponse({
+      success: false,
+      error: error.message
+    });
+  }
+}
+
+/**
+ * JSONレスポンス
+ */
+function jsonResponse(data) {
+  return ContentService
+    .createTextOutput(JSON.stringify(data))
+    .setMimeType(ContentService.MimeType.JSON);
+}
+
+/**
+ * 毎日3時台に「記録」シートのデータをクリア
+ */
+function clearAndScheduleDaily() {
+  const sheet = SpreadsheetApp
+    .getActiveSpreadsheet()
+    .getSheetByName(SHEET_NAME);
+
+  if (!sheet) return;
+
+  const lastRow = sheet.getLastRow();
+  const lastCol = sheet.getLastColumn();
+
+  if (lastRow > 1 && lastCol > 0) {
+    sheet.getRange(2, 1, lastRow - 1, lastCol).clearContent();
+  }
+
+  const triggers = ScriptApp.getProjectTriggers();
+
+  for (const trigger of triggers) {
+    if (trigger.getHandlerFunction() === 'clearAndScheduleDaily') {
+      ScriptApp.deleteTrigger(trigger);
+    }
+  }
+
+  ScriptApp.newTrigger('clearAndScheduleDaily')
+    .timeBased()
+    .everyDays(1)
+    .atHour(3)
+    .create();
+}
